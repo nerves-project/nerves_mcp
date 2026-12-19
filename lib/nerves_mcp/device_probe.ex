@@ -21,15 +21,12 @@ defmodule NervesMCP.DeviceProbe do
   Elixir degrades to `:shell` rather than reporting failure, so the server can
   still offer the shell tools.
 
-  `NervesMCP.Server.server/0` reads `mode/1` on every request and lists tools
-  accordingly. On a mode change we broadcast `notifications/tools/list_changed`
-  so connected clients refetch the tool list immediately.
+  There is one probe per device, known by the server id and the device id
+  together. The tools read `mode/1` to tell a caller that asks for Elixir on a
+  device that runs none, or the other way around, what to use instead.
   """
 
   use GenServer
-
-  alias EMCP.SessionStore
-  alias EMCP.Transport.StreamableHTTP
 
   require Logger
 
@@ -78,7 +75,11 @@ defmodule NervesMCP.DeviceProbe do
     GenServer.cast(name(id), :touch)
   end
 
-  @doc "Run a probe synchronously in the caller and update the cached mode."
+  @doc """
+  Run a probe synchronously in the caller and update the cached mode.
+
+  A device that was busy gives `:busy`, and the cached mode is left as it was.
+  """
   @spec refresh(term(), timeout()) :: {mode() | :busy, String.t()}
   def refresh(id, timeout \\ @probe_timeout) do
     result = run_probe(id, timeout)
@@ -187,7 +188,8 @@ defmodule NervesMCP.DeviceProbe do
   def run_probe(id, timeout) do
     raw =
       try do
-        NervesMCP.Connection.probe(id, timeout)
+        {server, device} = id
+        NervesMCP.Connection.probe(server, device, timeout)
       catch
         kind, reason -> {:error, {kind, reason}}
       end
@@ -218,6 +220,7 @@ defmodule NervesMCP.DeviceProbe do
 
   defp classify(:noise), do: {:shell, "serial responded but did not run Elixir"}
   defp classify(:down), do: {:down, "no response from device"}
+  defp classify(:disconnected), do: {:down, "disconnected, connect it to use it"}
   defp classify(:busy), do: {:busy, "device busy (evaluation in flight or console in use)"}
   defp classify({:error, reason}), do: {:unknown, "probe error: #{inspect(reason)}"}
 
@@ -226,22 +229,10 @@ defmodule NervesMCP.DeviceProbe do
 
   defp apply_result(state, {mode, detail}) do
     if mode != state.mode do
-      Logger.info("DeviceProbe: #{state.mode} -> #{mode} (#{detail})")
-      broadcast_tools_changed()
+      Logger.info("NervesMCP #{inspect(state.id)}: #{state.mode} -> #{mode} (#{detail})")
     end
 
     %{state | mode: mode, detail: detail}
-  end
-
-  defp broadcast_tools_changed() do
-    StreamableHTTP.broadcast(SessionStore.ETS, %{
-      "jsonrpc" => "2.0",
-      "method" => "notifications/tools/list_changed"
-    })
-  rescue
-    _ -> :ok
-  catch
-    _, _ -> :ok
   end
 
   defp schedule_tick(), do: Process.send_after(self(), :tick, @tick)

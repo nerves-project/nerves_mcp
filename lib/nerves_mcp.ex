@@ -4,20 +4,65 @@
 
 defmodule NervesMCP do
   @moduledoc """
-  MCP Server for interacting with Nerves devices.
+  MCP server for working with Nerves devices.
 
-  ## Running the Server
+  One server works with any number of devices. Which devices is said by its
+  config, a map that is easy to keep as JSON, see `NervesMCP.Config`:
 
-  Start with `mix nerves_mcp`, or with `iex -S mix` when a connection is
-  configured.
+      %{
+        "devices" => %{
+          "bench" => %{"type" => "uart", "port" => "/dev/ttyUSB0"},
+          "kitchen" => %{"type" => "ssh", "host" => "nerves-1234.local"}
+        }
+      }
 
-  The MCP server will be available at: `http://localhost:13000/mcp`
+  The keys under `"devices"` are device ids. Every MCP tool that works on a
+  device takes one as `device`, and so do the functions here and in
+  `NervesMCP.Connection`.
 
-  ## Configuration
+  ## Running a server
 
-  Configure in your `config/config.exs`:
+  Start one with `mix nerves_mcp`, see `NervesMCP.CLI`, or from code:
 
-  ### HTTP Server Port
+      {:ok, server} = NervesMCP.start_server(:default, config: config)
+
+      server.url
+      #=> "http://localhost:13000/mcp"
+
+  A server does not need any devices to start. They can be added, removed,
+  connected and disconnected while it runs, here and through its MCP tools:
+
+      NervesMCP.add_device("attic", %{"type" => "ssh", "host" => "attic.local"})
+      NervesMCP.disconnect_device("bench")
+      NervesMCP.connect_device("bench")
+      NervesMCP.remove_device("attic")
+
+      NervesMCP.load_config(other_config)
+      NervesMCP.config()
+
+  `config/1` returns the config as it is after all of that, ready to be stored
+  and given to `start_server/2` or `load_config/2` another time.
+
+  These functions take the id of the server first, and leave it out for the
+  server `:default`. One server is enough for many devices. More than one is
+  of use to keep groups of devices apart, each on its own port.
+
+  ## Devices that cannot be reached
+
+  A device whose link cannot be opened, or is lost, is tried again after a
+  second, then two, then four, and so on up to once an hour, until the device
+  has sent something. `connect_device/2` tries right away and starts the delays
+  over. `devices/1` shows where each link stands.
+
+  ## Application config
+
+  A server `:default` is started with the application when `:devices` is
+  configured, which is also what `mix nerves_mcp` starts from:
+
+      config :nerves_mcp, :devices, %{
+        "bench" => %{"type" => "uart", "port" => "/dev/ttyUSB0", "speed" => 115_200},
+        "kitchen" => %{"type" => "ssh", "host" => "nerves.local", "user" => "root"}
+      }
 
       config :nerves_mcp, :port, 13000
 
@@ -26,113 +71,86 @@ defmodule NervesMCP do
 
       config :nerves_mcp, :ip, :any
 
-  ### UART (Serial) Connection
+  Nothing the devices print is written to disk unless you ask for it. To have
+  a file per device in a directory:
 
-      config :nerves_mcp, :connection,
-        type: :uart,
-        port: "/dev/ttyUSB2",
-        speed: 115_200
+      config :nerves_mcp, :log_dir, "nerves_mcp_logs"
 
-  ### SSH Connection
+  The files hold whatever passed over the consoles, which can include secrets.
 
-      config :nerves_mcp, :connection,
-        type: :ssh,
-        host: "nerves.local",
-        user: "root",
-        port: 22
+  ## Interactive console
 
-  ### Logging device output
+  `NervesMCP.console("bench")` opens an interactive console to a device.
+  Type `#quit` to leave it, or `#history` to see buffered output.
 
-  Nothing the device prints is written to disk unless you ask for it. To append
-  everything the default server receives to a file:
-
-      config :nerves_mcp, :log_file, "nerves_mcp.log"
-
-  The file holds whatever passed over the console, which can include secrets.
-
-  ## Interactive Console
-
-  Call `NervesMCP.console()` to enter an interactive console session.
-  Type `#quit` to exit and return to IEx, or `#history` to view buffered output.
-
-  ## Output History
-
-  Device output that arrives when no console is attached is stored in a
-  circular buffer. Call `NervesMCP.history()` to view it, or use `#history`
-  in the console.
-
-  ## Use as a library
-
-  A host application can run one server per device, each on its own port:
-
-      {:ok, server} =
-        NervesMCP.start_server("nerves-1234.local",
-          connection: [type: :ssh, host: "nerves-1234.local"]
-        )
-
-      server.url
-      #=> "http://localhost:13000/mcp"
-
-  Ports are handed out from `default_port/0` upwards, so the first server lands
-  on 13000, the next on 13001, and so on. Pass `:port` to choose where to look,
-  see `start_server/2`.
-
-  To collect what goes on with a device, pass a function as `:on_output`. It is
-  given everything the device prints, including what the MCP tools cause:
-
-      NervesMCP.start_server(id,
-        connection: connection,
-        on_output: fn data -> MyApp.DeviceLog.append(id, data) end
-      )
+  Device output is kept in a circular buffer per device, whether a console is
+  attached or not. `NervesMCP.history("bench")` prints it.
   """
 
+  alias NervesMCP.Config
   alias NervesMCP.Connection
+  alias NervesMCP.Devices
   alias NervesMCP.Instance
 
   @default_port 13_000
   @port_span 100
 
-  @type id :: term()
-  @type server :: %{id: id(), port: :inet.port_number(), url: String.t(), connection: keyword()}
+  @type id() :: term()
+  @type server() :: %{id: id(), port: :inet.port_number(), url: String.t()}
+  @type device_status() :: %{
+          id: String.t(),
+          type: String.t(),
+          description: String.t(),
+          connect: boolean(),
+          link: :connected | :retrying | :disconnected,
+          retry_in_ms: non_neg_integer() | nil,
+          last_error: String.t() | nil,
+          mode: NervesMCP.DeviceProbe.mode(),
+          detail: String.t(),
+          log_file: String.t() | nil
+        }
 
   @doc "The port the first server listens on unless told otherwise."
   @spec default_port() :: :inet.port_number()
   def default_port(), do: @default_port
 
   @doc """
-  Starts an MCP server for one device.
+  Starts an MCP server.
 
-  `id` names the server and is what every other function takes to refer to it.
-  Any term works; a hostname or serial port path is a natural choice.
+  `id` names the server and is what the other functions take to refer to it.
+  Any term works. Those functions use `:default` when they are not given one.
 
   ## Options
 
-    * `:connection` (required) - how to reach the device, in the same shape as
-      the `:connection` application config: `[type: :ssh, host: "nerves.local",
-      user: "root", port: 22]` or `[type: :uart, port: "/dev/ttyUSB0", speed:
-      115_200]`.
+    * `:config` - the devices to start with, see `NervesMCP.Config`. Defaults
+      to none.
     * `:port` - the HTTP port to listen on. Either one port, or an enumerable of
       ports to try in order, of which the first free one is used. Defaults to
-      #{@default_port}..#{@default_port + @port_span - 1}. To keep a device on
+      #{@default_port}..#{@default_port + @port_span - 1}. To keep a server on
       the port it had last time, put that port first.
     * `:ip` - the address to listen on, as Bandit's `:ip` option. Defaults to
       `:loopback`, which accepts local clients only. Anyone who can reach the
-      port can run code on the device, so only pass `:any` on a trusted network.
-    * `:on_output` - a function that is called with each piece of output the
-      device sends, as a binary. Pieces arrive as they come off the wire, so
-      they do not line up with lines. The function runs in the connection
-      process and holds up the device while it does, so keep it quick. Not set
-      by default.
-    * `:log_file` - a file to append all device output to. Not set by default.
+      port can run code on the devices, so only pass `:any` on a trusted
+      network.
+    * `:config_tools` - whether MCP clients may change which devices there are,
+      with the `load_config`, `add_device` and `remove_device` tools. Defaults
+      to `true`. With `false` only this module changes the config.
+    * `:on_output` - a function that is called with a device id and each piece
+      of output that device sends, as a binary. Pieces arrive as they come off
+      the wire, so they do not line up with lines. The function runs in the
+      device's connection process and holds up the device while it does, so
+      keep it quick. Not set by default.
+    * `:log_dir` - a directory to keep a file per device in, to which all of
+      its output is appended. `devices/1` gives the path of each as
+      `:log_file`. Not set by default.
 
   Returns `{:error, :already_started}` if a server with this id is running,
   `{:error, :no_free_port}` if none of the ports could be used,
-  `{:error, {:invalid_connection, message}}` if the connection cannot work and
+  `{:error, {:invalid_config, message}}` if the config cannot be used and
   `{:error, {:invalid_option, message}}` if another option cannot be used.
   """
   @spec start_server(id(), keyword()) :: {:ok, server()} | {:error, term()}
-  def start_server(id, opts) do
-    connection = Keyword.fetch!(opts, :connection)
+  def start_server(id \\ :default, opts) do
     ip = Keyword.get(opts, :ip, :loopback)
 
     ports =
@@ -142,46 +160,49 @@ defmodule NervesMCP do
       end
 
     with nil <- server(id),
-         :ok <- Connection.validate(connection),
+         {:ok, config} <- Devices.check(Keyword.get(opts, :config, Config.new())),
          {:ok, outputs} <- outputs(opts) do
-      settings = [id: id, connection: connection, ip: ip, outputs: outputs]
+      settings =
+        [id: id, config: config, ip: ip, config_tools: Keyword.get(opts, :config_tools, true)] ++
+          outputs ++ Keyword.take(opts, [:retry, :transport])
+
       start_on_first_free(settings, Enum.to_list(ports))
     else
       %{} -> {:error, :already_started}
       {:error, {:invalid_option, _message}} = error -> error
-      {:error, message} -> {:error, {:invalid_connection, message}}
+      {:error, message} -> {:error, {:invalid_config, message}}
     end
   end
 
   defp outputs(opts) do
     with {:ok, callback} <- callback_output(opts[:on_output]),
-         {:ok, log} <- log_output(opts[:log_file]) do
+         {:ok, log} <- log_output(opts[:log_dir]) do
       {:ok, callback ++ log}
     end
   end
 
   defp callback_output(nil), do: {:ok, []}
-  defp callback_output(fun) when is_function(fun, 1), do: {:ok, [fun]}
+  defp callback_output(fun) when is_function(fun, 2), do: {:ok, [on_output: fun]}
 
   defp callback_output(_other),
-    do: {:error, {:invalid_option, ":on_output must be a function that takes one argument"}}
+    do: {:error, {:invalid_option, ":on_output must be a function that takes two arguments"}}
 
   defp log_output(nil), do: {:ok, []}
 
-  defp log_output(path) when is_binary(path) do
-    path = Path.expand(path)
+  defp log_output(dir) when is_binary(dir) do
+    dir = Path.expand(dir)
 
-    with :ok <- File.mkdir_p(Path.dirname(path)),
-         :ok <- File.write(path, "", [:append]) do
-      {:ok, [&File.write!(path, &1, [:append])]}
-    else
+    case File.mkdir_p(dir) do
+      :ok ->
+        {:ok, [log_dir: dir]}
+
       {:error, reason} ->
         {:error,
-         {:invalid_option, "cannot write to log file #{path}: #{:file.format_error(reason)}"}}
+         {:invalid_option, "cannot use log directory #{dir}: #{:file.format_error(reason)}"}}
     end
   end
 
-  defp log_output(_other), do: {:error, {:invalid_option, ":log_file must be a path"}}
+  defp log_output(_other), do: {:error, {:invalid_option, ":log_dir must be a path"}}
 
   defp start_on_first_free(_settings, []), do: {:error, :no_free_port}
 
@@ -225,9 +246,9 @@ defmodule NervesMCP do
     end
   end
 
-  @doc "Stops a server and closes its device connection."
+  @doc "Stops a server and closes the links to its devices."
   @spec stop_server(id()) :: :ok | {:error, :not_found}
-  def stop_server(id) do
+  def stop_server(id \\ :default) do
     case Instance.lookup(id, :instance) do
       {:ok, pid, _info} -> DynamicSupervisor.terminate_child(NervesMCP.InstanceSupervisor, pid)
       :error -> {:error, :not_found}
@@ -236,7 +257,7 @@ defmodule NervesMCP do
 
   @doc "Describes a running server, or returns `nil` if there is none with this id."
   @spec server(id()) :: server() | nil
-  def server(id) do
+  def server(id \\ :default) do
     case Instance.lookup(id, :instance) do
       {:ok, _pid, info} -> describe(Map.put(info, :id, id))
       :error -> nil
@@ -247,57 +268,176 @@ defmodule NervesMCP do
   @spec servers() :: [server()]
   def servers(), do: Enum.map(Instance.all(), &describe/1)
 
-  defp describe(info), do: Map.put(info, :url, "http://localhost:#{info.port}/mcp")
+  defp describe(info),
+    do: %{id: info.id, port: info.port, url: "http://localhost:#{info.port}/mcp"}
 
   @doc """
-  Opens an interactive console to the connected device.
+  Makes the devices of a server those of `config`.
+
+  The config replaces the one the server had. Devices that are not in it are
+  removed, new ones are added, and a device that is the same in both keeps its
+  link and whatever is going on over it. Nothing changes when the config cannot
+  be used.
+
+  Returns the config as it is then, with string keys and defaults filled in.
+  """
+  @spec load_config(id(), map()) :: {:ok, Config.t()} | {:error, String.t()}
+  def load_config(server \\ :default, config), do: Devices.load(server, config)
+
+  @doc """
+  The config of a server as it is now, in the form `load_config/2` takes.
+
+  It has every device that was loaded or added and not removed, and
+  `"connect"` says for each whether it is connected or was disconnected.
+  It also has the passwords it was given.
+  """
+  @spec config(id()) :: {:ok, Config.t()} | {:error, String.t()}
+  def config(server \\ :default), do: Devices.config(server)
+
+  @doc """
+  Adds a device to a server and opens the link to it.
+
+  `device_id` is any string that no other device of the server has, and
+  `device` is a device as in `NervesMCP.Config`:
+
+      NervesMCP.add_device("kitchen", %{"type" => "ssh", "host" => "nerves.local"})
+
+  Fails when the server already has a device with this id.
+  """
+  @spec add_device(id(), String.t() | atom(), map()) :: :ok | {:error, String.t()}
+  def add_device(server \\ :default, device_id, device),
+    do: Devices.add(server, device_id, device)
+
+  @doc "Closes the link to a device and takes it out of the server's config."
+  @spec remove_device(id(), String.t()) :: :ok | {:error, String.t()}
+  def remove_device(server \\ :default, device_id), do: Devices.remove(server, device_id)
+
+  @doc """
+  Opens the link to a device.
+
+  A device that was disconnected is connected again. One whose link could not
+  be opened is tried now, instead of when its next try is due.
+  """
+  @spec connect_device(id(), String.t()) :: :ok | {:error, String.t()}
+  def connect_device(server \\ :default, device_id), do: Devices.connect(server, device_id)
+
+  @doc """
+  Closes the link to a device and keeps it closed.
+
+  The device stays in the config, with `"connect"` set to `false`. This frees
+  a serial port for something else to use, for instance.
+  """
+  @spec disconnect_device(id(), String.t()) :: :ok | {:error, String.t()}
+  def disconnect_device(server \\ :default, device_id),
+    do: Devices.disconnect(server, device_id)
+
+  @doc """
+  Where each device of a server stands, in order of id.
+
+  `:link` is `:connected`, `:retrying` with the time until the next try in
+  `:retry_in_ms`, or `:disconnected`. `:mode` is what was detected on the
+  device, see `NervesMCP.DeviceProbe`.
+  """
+  @spec devices(id()) :: {:ok, [device_status()]} | {:error, String.t()}
+  def devices(server \\ :default), do: Devices.list(server)
+
+  @doc """
+  Opens an interactive console to a device.
 
   Displays all incoming data from the device and allows you to send
   commands directly. Type `#quit` to exit the console and return to IEx.
+
+  With `nil` for the device, or `console/0`, the one device of the server is
+  used when it has just one.
   """
-  @spec console(id()) :: :ok
-  def console(id \\ :default) do
-    receiver =
-      spawn_link(fn ->
-        monitor_and_attach(id)
-        receive_loop(id)
-      end)
+  @spec console() :: :ok | {:error, String.t()}
+  def console(), do: console(:default, nil)
 
-    IO.puts("Connected to device console. Commands: #quit, #history")
-    IO.puts("---")
+  @doc """
+  Opens an interactive console to a device, see `console/0`.
+  """
+  @spec console(id(), String.t() | nil) :: :ok | {:error, String.t()}
+  def console(server \\ :default, device_id)
 
-    try do
-      input_loop(id)
-    after
-      send(receiver, :stop)
-      Connection.detach_console(id)
+  def console(server, device_id) do
+    with {:ok, device_id} <- pick(server, device_id) do
+      id = {server, device_id}
+
+      receiver =
+        spawn_link(fn ->
+          monitor_and_attach(id)
+          receive_loop(id)
+        end)
+
+      IO.puts("Connected to the console of #{device_id}. Commands: #quit, #history")
+      IO.puts("---")
+
+      try do
+        input_loop(id)
+      after
+        send(receiver, :stop)
+        detach(id)
+      end
+
+      IO.puts("---")
+      IO.puts("Console closed.")
+      :ok
     end
-
-    IO.puts("---")
-    IO.puts("Console closed.")
-    :ok
   end
 
   @doc """
-  Prints the buffered device output history.
+  Prints the buffered output history of a device.
 
-  All device output that arrives when no console is attached is stored
-  in a circular buffer. Use this to view what you might have missed.
+  Device output is stored in a circular buffer. Use this to view what you
+  might have missed. With `nil` for the device, or `history/0`, the one device
+  of the server is used when it has just one.
   """
-  @spec history(id()) :: :ok
-  def history(id \\ :default) do
-    IO.puts(NervesMCP.History.get(id))
-    :ok
+  @spec history() :: :ok | {:error, String.t()}
+  def history(), do: history(:default, nil)
+
+  @doc """
+  Prints the buffered output history of a device, see `history/0`.
+  """
+  @spec history(id(), String.t() | nil) :: :ok | {:error, String.t()}
+  def history(server \\ :default, device_id)
+
+  def history(server, device_id) do
+    with {:ok, device_id} <- pick(server, device_id) do
+      IO.puts(NervesMCP.History.get({server, device_id}))
+      :ok
+    end
+  end
+
+  defp pick(server, nil) do
+    with {:ok, %{"devices" => devices}} <- Devices.config(server) do
+      case Map.keys(devices) do
+        [device_id] -> {:ok, device_id}
+        [] -> {:error, "there are no devices"}
+        ids -> {:error, "say which device: #{ids |> Enum.sort() |> Enum.join(", ")}"}
+      end
+    end
+  end
+
+  defp pick(server, device_id), do: Devices.fetch(server, device_id)
+
+  defp detach({server, device_id}) do
+    Connection.detach_console(server, device_id)
+  catch
+    # The device was removed while the console was open.
+    :exit, _reason -> :ok
   end
 
   defp monitor_and_attach(id) do
     pid = wait_for_process(id)
     Process.monitor(pid)
-    Connection.attach_console(id, self())
+    {server, device_id} = id
+    Connection.attach_console(server, device_id, self())
   end
 
   defp wait_for_process(id) do
-    case Connection.whereis(id) do
+    {server, device_id} = id
+
+    case Connection.whereis(server, device_id) do
       nil ->
         Process.sleep(200)
         wait_for_process(id)
@@ -365,7 +505,8 @@ defmodule NervesMCP do
             input_loop(id)
 
           _ ->
-            Connection.send_raw(id, input)
+            {server, device_id} = id
+            Connection.send_raw(server, device_id, input)
             input_loop(id)
         end
     end

@@ -6,7 +6,9 @@ defmodule NervesMCP.Connection.Worker do
   @moduledoc false
 
   # Owns the link to one device. Requests run one at a time, in the order they
-  # arrive, and the link is reopened with a growing delay whenever it is lost.
+  # arrive. A link that cannot be opened, or is lost, is tried again after a
+  # delay that doubles each time, up to once an hour, until the device has sent
+  # something. A link that was disconnected stays closed until it is connected.
 
   use GenServer
 
@@ -16,8 +18,7 @@ defmodule NervesMCP.Connection.Worker do
   require Logger
 
   @initial_retry_delay 1_000
-  @max_retry_delay 30_000
-  @not_connected "Device not connected (reconnecting...)"
+  @max_retry_delay 3_600_000
   # What a device prints once a request is answered, such as the prompt, is
   # kept off the console for this long.
   @settle 150
@@ -36,6 +37,8 @@ defmodule NervesMCP.Connection.Worker do
     # Lets terminate/2 run on shutdown so the link is closed.
     Process.flag(:trap_exit, true)
 
+    retry = Keyword.get(opts, :retry, [])
+
     state = %{
       id: Keyword.fetch!(opts, :id),
       config: Keyword.fetch!(opts, :config),
@@ -48,13 +51,22 @@ defmodule NervesMCP.Connection.Worker do
       line_open?: false,
       typed_at: nil,
       quiet_until: nil,
-      retry_delay: @initial_retry_delay,
+      enabled?: Keyword.get(opts, :connect, true),
+      initial_retry_delay: Keyword.get(retry, :initial, @initial_retry_delay),
+      max_retry_delay: Keyword.get(retry, :max, @max_retry_delay),
+      retry_delay: Keyword.get(retry, :initial, @initial_retry_delay),
       retry_timer: nil,
+      retry_at: nil,
+      last_error: nil,
       reported_down?: false
     }
 
-    {:ok, open(state)}
+    {:ok, if(state.enabled?, do: open(state), else: state)}
   end
+
+  @doc "The delay that follows `delay` when the link still cannot be opened."
+  @spec backoff(pos_integer(), pos_integer()) :: pos_integer()
+  def backoff(delay, max \\ @max_retry_delay), do: min(delay * 2, max)
 
   @impl GenServer
   def handle_call({:attach_console, pid}, _from, state) do
@@ -66,9 +78,48 @@ defmodule NervesMCP.Connection.Worker do
     {:reply, :ok, detach(state)}
   end
 
+  def handle_call(:status, _from, state) do
+    {:reply, status(state), state}
+  end
+
+  # Tries now and starts the delays over, whatever state the link was in.
+  def handle_call(:connect, _from, %{handle: nil} = state) do
+    state = cancel_retry(%{state | enabled?: true, retry_delay: state.initial_retry_delay})
+    {:reply, :ok, open(state)}
+  end
+
+  def handle_call(:connect, _from, state) do
+    {:reply, :ok, state}
+  end
+
+  def handle_call(:disconnect, _from, state) do
+    if state.enabled?, do: to_console(state, "\r\n--- Disconnected ---\r\n")
+    state = drop(state, "Device was disconnected")
+    {:reply, :ok, %{state | enabled?: false, last_error: nil, reported_down?: false}}
+  end
+
+  def handle_call(request, _from, %{enabled?: false} = state)
+      when request in [:reconnect, :retry_now] do
+    {:reply, {:error, not_connected(state)}, state}
+  end
+
   def handle_call(:reconnect, _from, state) do
     state = state |> drop("Device connection is being re-established") |> open()
     {:reply, if(state.handle, do: :ok, else: {:error, "reconnect failed"}), state}
+  end
+
+  # Tries a link that is waiting to be tried, without touching one that is open.
+  def handle_call(:retry_now, _from, %{handle: nil} = state) do
+    state = state |> cancel_retry() |> open()
+    {:reply, if(state.handle, do: :ok, else: {:error, "reconnect failed"}), state}
+  end
+
+  def handle_call(:retry_now, _from, state) do
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:probe, _timeout}, _from, %{enabled?: false} = state) do
+    {:reply, :disconnected, state}
   end
 
   def handle_call({:probe, _timeout}, _from, %{handle: nil} = state) do
@@ -84,7 +135,7 @@ defmodule NervesMCP.Connection.Worker do
   end
 
   def handle_call({_kind, _text, _timeout}, _from, %{handle: nil} = state) do
-    {:reply, {:error, @not_connected}, state}
+    {:reply, {:error, not_connected(state)}, state}
   end
 
   def handle_call({_kind, _text, _timeout} = request, from, state) do
@@ -98,8 +149,8 @@ defmodule NervesMCP.Connection.Worker do
   end
 
   @impl GenServer
-  def handle_info(:reconnect, %{handle: nil} = state) do
-    {:noreply, open(%{state | retry_timer: nil})}
+  def handle_info(:reconnect, %{handle: nil, enabled?: true} = state) do
+    {:noreply, open(%{state | retry_timer: nil, retry_at: nil})}
   end
 
   def handle_info({:request_timeout, marker}, %{current: %{marker: marker}} = state) do
@@ -143,7 +194,7 @@ defmodule NervesMCP.Connection.Worker do
       {:ok, handle} ->
         Logger.info("NervesMCP #{inspect(state.id)}: device link opened")
         to_console(state, "\r\n--- Connected ---\r\n")
-        %{state | handle: handle}
+        %{state | handle: handle, last_error: nil}
 
       {:error, reason} ->
         retry(state, reason)
@@ -158,7 +209,7 @@ defmodule NervesMCP.Connection.Worker do
   # Closes the link and answers everything that was waiting on it.
   defp drop(state, message) do
     if state.handle, do: state.transport.close(state.handle)
-    if state.retry_timer, do: Process.cancel_timer(state.retry_timer)
+    state = cancel_retry(state)
 
     if state.current do
       Process.cancel_timer(state.current.timer)
@@ -169,29 +220,64 @@ defmodule NervesMCP.Connection.Worker do
       GenServer.reply(from, failure(kind, message))
     end
 
-    %{state | handle: nil, current: nil, queue: :queue.new(), retry_timer: nil}
+    %{state | handle: nil, current: nil, queue: :queue.new()}
+  end
+
+  defp cancel_retry(state) do
+    if state.retry_timer, do: Process.cancel_timer(state.retry_timer)
+    %{state | retry_timer: nil, retry_at: nil}
   end
 
   defp failure(:probe, _message), do: :down
   defp failure(_kind, message), do: {:error, message}
 
   defp retry(state, reason) do
-    message = "NervesMCP #{inspect(state.id)}: no device link (#{inspect(reason)}), retrying"
+    delay = state.retry_delay
+
+    message =
+      "NervesMCP #{inspect(state.id)}: no device link (#{inspect(reason)}), " <>
+        "trying again in #{duration(delay)}"
+
     if state.reported_down?, do: Logger.debug(message), else: Logger.warning(message)
 
     %{
       state
-      | retry_timer: Process.send_after(self(), :reconnect, state.retry_delay),
-        retry_delay: min(state.retry_delay * 2, @max_retry_delay),
+      | retry_timer: Process.send_after(self(), :reconnect, delay),
+        retry_at: now() + delay,
+        retry_delay: backoff(delay, state.max_retry_delay),
+        last_error: inspect(reason),
         reported_down?: true
     }
   end
+
+  defp status(%{enabled?: false}),
+    do: %{state: :disconnected, retry_in_ms: nil, last_error: nil}
+
+  defp status(%{handle: nil} = state) do
+    retry_in = if state.retry_at, do: max(state.retry_at - now(), 0)
+    %{state: :retrying, retry_in_ms: retry_in, last_error: state.last_error}
+  end
+
+  defp status(_state), do: %{state: :connected, retry_in_ms: nil, last_error: nil}
+
+  defp not_connected(%{enabled?: false}),
+    do: "Device is disconnected, connect it to use it"
+
+  defp not_connected(state) do
+    case status(state).retry_in_ms do
+      nil -> "Device not connected (reconnecting...)"
+      ms -> "Device not connected (next try in #{duration(ms)})"
+    end
+  end
+
+  defp duration(ms) when ms < 60_000, do: "#{div(ms + 999, 1000)}s"
+  defp duration(ms), do: "#{div(ms + 59_999, 60_000)}min"
 
   defp received(state, data) do
     History.push(state.id, data)
     emit(state, data)
     # Only a link that carries data counts as working again.
-    state = %{state | retry_delay: @initial_retry_delay, reported_down?: false}
+    state = %{state | retry_delay: state.initial_retry_delay, reported_down?: false}
 
     case state.current do
       nil ->

@@ -16,23 +16,27 @@ defmodule NervesMCP.Tools.ShellEvalOutput do
   @impl EMCP.Tool
   def description(),
     do:
-      "Run a shell command on the connected device and return stdout, stderr and the exit code (offered when the device is not running Elixir)"
+      "Run a shell command on a device that does not run Elixir and return stdout, stderr and the exit code"
 
   @impl EMCP.Tool
   def input_schema() do
     %{
       type: :object,
       properties: %{
+        device: Tools.device_property(),
         command: %{type: :string, description: "Shell command to run on the device"},
         timeout: %{type: :integer, description: "Timeout in milliseconds (default: 15000)"}
       },
-      required: [:command]
+      required: [:device, :command]
     }
   end
 
   @impl EMCP.Tool
   def call(_conn, args) do
-    id = NervesMCP.Instance.current()
-    Tools.respond(Connection.shell_eval_output(id, args["command"], args["timeout"] || 15_000))
+    Tools.with_device(args, :shell, fn server, device ->
+      Tools.respond(
+        Connection.shell_eval_output(server, device, args["command"], args["timeout"] || 15_000)
+      )
+    end)
   end
 end

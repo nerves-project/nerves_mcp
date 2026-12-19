@@ -7,18 +7,22 @@ defmodule NervesMCP.Tools.GrepRingLogger do
 
   @behaviour EMCP.Tool
 
+  alias NervesMCP.Connection
+  alias NervesMCP.Tools
+
   @impl EMCP.Tool
   def name(), do: "grep_ring_logger"
 
   @impl EMCP.Tool
   def description(),
-    do: "Filter the connected Nerves device's RingLogger buffer by a substring or regex pattern"
+    do: "Filter a Nerves device's RingLogger buffer by a substring or regex pattern"
 
   @impl EMCP.Tool
   def input_schema() do
     %{
       type: :object,
       properties: %{
+        device: Tools.device_property(),
         pattern: %{
           type: :string,
           description: "Substring (or regex if `regex` is true) to match log lines against"
@@ -36,7 +40,7 @@ defmodule NervesMCP.Tools.GrepRingLogger do
           description: "Timeout in milliseconds (default: 15000)"
         }
       },
-      required: [:pattern]
+      required: [:device, :pattern]
     }
   end
 
@@ -49,9 +53,9 @@ defmodule NervesMCP.Tools.GrepRingLogger do
 
     code = build_code(pattern, regex?, tail)
 
-    NervesMCP.Instance.current()
-    |> NervesMCP.Connection.eval_output(code, timeout)
-    |> NervesMCP.Tools.respond()
+    Tools.with_device(args, :elixir, fn server, device ->
+      Tools.respond(Connection.eval_output(server, device, code, timeout))
+    end)
   end
 
   defp build_code(pattern, regex?, tail) do

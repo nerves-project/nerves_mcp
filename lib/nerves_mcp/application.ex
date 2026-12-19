@@ -29,22 +29,24 @@ defmodule NervesMCP.Application do
     end
   end
 
-  # A connection in config.exs starts the default server; otherwise servers are
+  # Devices in config.exs start the default server; otherwise servers are
   # started by `NervesMCP.start_server/2` or the CLI.
   defp start_configured_server() do
-    connection = Application.get_env(:nerves_mcp, :connection, [])
+    case Application.get_env(:nerves_mcp, :devices) do
+      nil ->
+        :ok
 
-    if Keyword.has_key?(connection, :type) do
-      opts = [
-        connection: connection,
-        port: Application.get_env(:nerves_mcp, :port, NervesMCP.default_port()),
-        ip: Application.get_env(:nerves_mcp, :ip, :loopback),
-        log_file: Application.get_env(:nerves_mcp, :log_file)
-      ]
+      devices ->
+        opts = [
+          config: %{"devices" => devices},
+          port: Application.get_env(:nerves_mcp, :port, NervesMCP.default_port()),
+          ip: Application.get_env(:nerves_mcp, :ip, :loopback),
+          log_dir: Application.get_env(:nerves_mcp, :log_dir)
+        ]
 
-      with {:error, reason} <- NervesMCP.start_server(:default, opts) do
-        Logger.error("NervesMCP could not start the configured server: #{inspect(reason)}")
-      end
+        with {:error, reason} <- NervesMCP.start_server(:default, opts) do
+          Logger.error("NervesMCP could not start the configured server: #{inspect(reason)}")
+        end
     end
   end
 end

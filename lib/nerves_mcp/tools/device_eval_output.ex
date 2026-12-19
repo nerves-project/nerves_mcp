@@ -15,24 +15,27 @@ defmodule NervesMCP.Tools.DeviceEvalOutput do
 
   @impl EMCP.Tool
   def description(),
-    do:
-      "Evaluate Elixir code on the connected Nerves device and return what it printed along with the result"
+    do: "Evaluate Elixir code on a device and return what it printed along with the result"
 
   @impl EMCP.Tool
   def input_schema() do
     %{
       type: :object,
       properties: %{
+        device: Tools.device_property(),
         code: %{type: :string, description: "Elixir code to evaluate on the device"},
         timeout: %{type: :integer, description: "Timeout in milliseconds (default: 15000)"}
       },
-      required: [:code]
+      required: [:device, :code]
     }
   end
 
   @impl EMCP.Tool
   def call(_conn, args) do
-    id = NervesMCP.Instance.current()
-    Tools.respond(Connection.eval_output(id, args["code"], args["timeout"] || 15_000))
+    Tools.with_device(args, :elixir, fn server, device ->
+      Tools.respond(
+        Connection.eval_output(server, device, args["code"], args["timeout"] || 15_000)
+      )
+    end)
   end
 end
