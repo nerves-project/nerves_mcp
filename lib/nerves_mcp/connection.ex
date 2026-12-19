@@ -4,10 +4,11 @@
 
 defmodule NervesMCP.Connection do
   @moduledoc """
-  Talks to the device behind a running server, whichever transport it uses.
+  Talks to a device of a running server, whichever transport it uses.
 
-  Every function takes the id the server was started with, see
-  `NervesMCP.start_server/2`.
+  Every function takes the id of the server, as given to
+  `NervesMCP.start_server/2`, and the id of the device, as it is in the
+  server's config.
 
   Requests to one device run one at a time. A request made while another is in
   flight waits its turn, and its timeout starts counting when it is sent to the
@@ -18,7 +19,13 @@ defmodule NervesMCP.Connection do
   alias NervesMCP.Connection.SSH
   alias NervesMCP.Instance
 
-  @type id() :: term()
+  @type server() :: term()
+  @type device() :: String.t()
+  @type link() :: %{
+          state: :connected | :retrying | :disconnected,
+          retry_in_ms: non_neg_integer() | nil,
+          last_error: String.t() | nil
+        }
   @type result() :: {:ok, String.t()} | {:error, String.t()}
 
   @poll_timeout 5_000
@@ -29,30 +36,33 @@ defmodule NervesMCP.Connection do
 
   Code that raises, throws or exits gives `{:error, formatted_exception}`.
   """
-  @spec eval(id(), String.t(), timeout()) :: result()
-  def eval(id, code, timeout \\ 15_000), do: request(id, {:eval, code, timeout})
+  @spec eval(server(), device(), String.t(), timeout()) :: result()
+  def eval(server, device, code, timeout \\ 15_000),
+    do: request(server, device, {:eval, code, timeout})
 
   @doc "Evaluates Elixir code on the device, capturing what it prints as well."
-  @spec eval_output(id(), String.t(), timeout()) :: result()
-  def eval_output(id, code, timeout \\ 15_000), do: request(id, {:eval_output, code, timeout})
+  @spec eval_output(server(), device(), String.t(), timeout()) :: result()
+  def eval_output(server, device, code, timeout \\ 15_000),
+    do: request(server, device, {:eval_output, code, timeout})
 
   @doc "Runs a shell command on a device that offers a shell rather than IEx."
-  @spec shell_eval(id(), String.t(), timeout()) :: result()
-  def shell_eval(id, command, timeout \\ 15_000), do: request(id, {:shell_eval, command, timeout})
+  @spec shell_eval(server(), device(), String.t(), timeout()) :: result()
+  def shell_eval(server, device, command, timeout \\ 15_000),
+    do: request(server, device, {:shell_eval, command, timeout})
 
   @doc "Runs a shell command, capturing stdout, stderr and the exit code."
-  @spec shell_eval_output(id(), String.t(), timeout()) :: result()
-  def shell_eval_output(id, command, timeout \\ 15_000),
-    do: request(id, {:shell_eval_output, command, timeout})
+  @spec shell_eval_output(server(), device(), String.t(), timeout()) :: result()
+  def shell_eval_output(server, device, command, timeout \\ 15_000),
+    do: request(server, device, {:shell_eval_output, command, timeout})
 
   @doc """
   Reads the UUID of the firmware the device is running.
 
   Fails when the device does not answer, does not run Nerves, or has no UUID.
   """
-  @spec firmware_uuid(id(), timeout()) :: result()
-  def firmware_uuid(id, timeout \\ @poll_timeout) do
-    with {:ok, value} <- eval(id, Protocol.firmware_uuid_code(), timeout) do
+  @spec firmware_uuid(server(), device(), timeout()) :: result()
+  def firmware_uuid(server, device, timeout \\ @poll_timeout) do
+    with {:ok, value} <- eval(server, device, Protocol.firmware_uuid_code(), timeout) do
       parse_uuid(value)
     end
   end
@@ -61,25 +71,26 @@ defmodule NervesMCP.Connection do
   Waits for the device to answer with a firmware UUID, for up to `timeout` ms.
 
   Useful after a reboot or a firmware update. An SSH connection is re-established
-  between attempts, since a session to a rebooted device can hang for a while.
+  between attempts, since a session to a rebooted device can hang for a while,
+  and a link that is waiting to be tried again is tried right away.
   """
-  @spec await_firmware_uuid(id(), non_neg_integer()) :: result()
-  def await_firmware_uuid(id, timeout \\ 60_000) do
-    poll_firmware_uuid(id, now() + timeout, "no attempt was made")
+  @spec await_firmware_uuid(server(), device(), non_neg_integer()) :: result()
+  def await_firmware_uuid(server, device, timeout \\ 60_000) do
+    poll_firmware_uuid({server, device}, now() + timeout, "no attempt was made")
   end
 
-  defp poll_firmware_uuid(id, deadline, last_error) do
+  defp poll_firmware_uuid({server, device} = id, deadline, last_error) do
     remaining = deadline - now()
 
     if remaining <= 0 do
       {:error, "Timed out waiting for the device to come up (#{last_error})"}
     else
-      case firmware_uuid(id, min(@poll_timeout, remaining)) do
+      case firmware_uuid(server, device, min(@poll_timeout, remaining)) do
         {:ok, uuid} ->
           {:ok, uuid}
 
         {:error, reason} ->
-          reconnect(id)
+          reconnect(server, device)
           Process.sleep(min(@poll_pause, max(0, deadline - now())))
           poll_firmware_uuid(id, deadline, reason)
       end
@@ -103,95 +114,99 @@ defmodule NervesMCP.Connection do
     * `:noise` - bytes came back but no Elixir result
     * `:down` - not connected, or nothing came back
     * `:busy` - other requests are in flight
+    * `:disconnected` - the device was disconnected, and stays so until it is
+      connected
   """
-  @spec probe(id(), timeout()) ::
-          {:ok, String.t()} | {:eval_error, String.t()} | :noise | :down | :busy
-  def probe(id, timeout \\ 4_000) do
-    GenServer.call(Instance.via(id, :connection), {:probe, timeout}, timeout + 1000)
+  @spec probe(server(), device(), timeout()) ::
+          {:ok, String.t()} | {:eval_error, String.t()} | :noise | :down | :busy | :disconnected
+  def probe(server, device, timeout \\ 4_000) do
+    GenServer.call(via(server, device), {:probe, timeout}, timeout + 1000)
   catch
     :exit, _reason -> :down
   end
 
-  @doc "Drops and re-establishes the connection. Only SSH needs this; UART is a no-op."
-  @spec reconnect(id()) :: :ok | {:error, String.t()}
-  def reconnect(id) do
-    case type(id) do
-      :ssh -> GenServer.call(Instance.via(id, :connection), :reconnect, 10_000)
-      _other -> :ok
-    end
+  @doc """
+  Makes sure the link is tried now.
+
+  An SSH link is dropped and opened again. A serial link is left alone if it is
+  open, and opened if it was waiting to be tried again. Nothing happens to a
+  device that was disconnected, see `NervesMCP.connect_device/2`.
+  """
+  @spec reconnect(server(), device()) :: :ok | {:error, String.t()}
+  def reconnect(server, device) do
+    message = if type(server, device) == :ssh, do: :reconnect, else: :retry_now
+    GenServer.call(via(server, device), message, 10_000)
   catch
     :exit, _reason -> :ok
   end
 
-  @doc "Sends everything the device prints outside of requests to `pid` as `{:console_data, binary}`."
-  @spec attach_console(id(), pid()) :: :ok
-  def attach_console(id, pid \\ self()) do
-    GenServer.call(Instance.via(id, :connection), {:attach_console, pid})
+  @doc """
+  Where the link to a device stands.
+
+  `:connected` means the link is open, which for SSH is as soon as `ssh` runs.
+  `:retrying` means it could not be opened or was lost, with the time until
+  the next try in `:retry_in_ms`. `:disconnected` means it is kept closed.
+  """
+  @spec link(server(), device()) :: link()
+  def link(server, device) do
+    GenServer.call(via(server, device), :status, 5_000)
+  catch
+    :exit, _reason -> %{state: :retrying, retry_in_ms: nil, last_error: "link is not running"}
   end
 
-  @spec detach_console(id()) :: :ok
-  def detach_console(id) do
-    GenServer.call(Instance.via(id, :connection), :detach_console)
+  @doc "Sends everything the device prints outside of requests to `pid` as `{:console_data, binary}`."
+  @spec attach_console(server(), device(), pid()) :: :ok
+  def attach_console(server, device, pid \\ self()) do
+    GenServer.call(via(server, device), {:attach_console, pid})
+  end
+
+  @spec detach_console(server(), device()) :: :ok
+  def detach_console(server, device) do
+    GenServer.call(via(server, device), :detach_console)
   end
 
   @doc "Writes bytes to the device as they are."
-  @spec send_raw(id(), iodata()) :: :ok
-  def send_raw(id, data) do
-    GenServer.cast(Instance.via(id, :connection), {:send_raw, data})
+  @spec send_raw(server(), device(), iodata()) :: :ok
+  def send_raw(server, device, data) do
+    GenServer.cast(via(server, device), {:send_raw, data})
   end
 
-  @doc "The connection process for a server, if it is running."
-  @spec whereis(id()) :: pid() | nil
-  def whereis(id) do
-    case Instance.lookup(id, :connection) do
+  @doc "The connection process for a device, if it is running."
+  @spec whereis(server(), device()) :: pid() | nil
+  def whereis(server, device) do
+    case Instance.lookup(Instance.device(server, device), :connection) do
       {:ok, pid, _type} -> pid
       :error -> nil
     end
   end
 
-  @doc "The transport a server uses: `:ssh`, `:uart`, or `nil` when it is not running."
-  @spec type(id()) :: :ssh | :uart | nil
-  def type(id) do
-    case Instance.lookup(id, :connection) do
+  @doc "The transport a device uses: `:ssh`, `:uart`, or `nil` when there is no such device."
+  @spec type(server(), device()) :: :ssh | :uart | nil
+  def type(server, device) do
+    case Instance.lookup(Instance.device(server, device), :connection) do
       {:ok, _pid, type} -> type
       :error -> nil
     end
   end
 
-  @doc """
-  Checks a `:connection` option before a server is started with it.
-  """
+  @doc false
+  # Checks that this machine has the programs a connection needs.
   @spec validate(keyword()) :: :ok | {:error, String.t()}
   def validate(connection) do
-    if Keyword.keyword?(connection) do
-      validate_type(Keyword.get(connection, :type), connection)
-    else
-      {:error, "connection must be a keyword list"}
+    case Keyword.fetch!(connection, :type) do
+      :ssh -> SSH.validate(connection)
+      :uart -> :ok
     end
   end
 
-  defp validate_type(:ssh, connection) do
-    if is_binary(connection[:host]) do
-      SSH.validate(connection)
-    else
-      {:error, "an :ssh connection needs a :host"}
-    end
-  end
-
-  defp validate_type(:uart, connection) do
-    if is_binary(connection[:port]), do: :ok, else: {:error, "a :uart connection needs a :port"}
-  end
-
-  defp validate_type(other, _connection) do
-    {:error, "connection :type must be :ssh or :uart, got: #{inspect(other)}"}
-  end
+  defp via(server, device), do: Instance.via(Instance.device(server, device), :connection)
 
   # The connection always answers, by its own timer at the latest.
-  defp request(id, message) do
-    GenServer.call(Instance.via(id, :connection), message, :infinity)
+  defp request(server, device, message) do
+    GenServer.call(via(server, device), message, :infinity)
   catch
     :exit, {:noproc, _call} ->
-      {:error, "Device connection not available (process not running)"}
+      {:error, "Device connection not available (there is no such device)"}
 
     :exit, reason ->
       {:error, "Device connection error: #{inspect(reason)}"}

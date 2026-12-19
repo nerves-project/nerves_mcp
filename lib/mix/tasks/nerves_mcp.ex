@@ -3,17 +3,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 defmodule Mix.Tasks.NervesMcp do
-  @shortdoc "Start NervesMCP server connected to a device"
+  @shortdoc "Start a NervesMCP server for one or more devices"
 
   @moduledoc """
-  Starts the NervesMCP server connected to a Nerves device.
+  Starts a NervesMCP server for Nerves devices.
 
   ## Examples
 
       mix nerves_mcp /dev/ttyUSB0
       mix nerves_mcp nerves.local --user root
+      mix nerves_mcp /dev/ttyUSB0 nerves-1.local nerves-2.local
       mix nerves_mcp --serial /dev/ttyACM0 --speed 9600
-      mix nerves_mcp --ssh 192.168.1.100 --port 4000
+      mix nerves_mcp --config devices.json --port 4000
+      mix nerves_mcp
 
   See `NervesMCP.CLI` for all options.
   """

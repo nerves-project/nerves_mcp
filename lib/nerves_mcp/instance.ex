@@ -5,9 +5,12 @@
 defmodule NervesMCP.Instance do
   @moduledoc false
 
-  # One MCP server for one device: its HTTP listener, device connection,
-  # output history and probe. Every process is registered under the server id,
-  # so any number of them can run side by side.
+  # One MCP server: its HTTP listener, the devices it works with and the
+  # process that keeps track of them. Every process is registered under the
+  # server id, so any number of servers can run side by side.
+  #
+  # A device is known by `{server id, device id}`, see `device/2`. Its
+  # processes are registered under that, each with a role of its own.
 
   use Supervisor
 
@@ -17,40 +20,37 @@ defmodule NervesMCP.Instance do
   @spec start_link(keyword()) :: Supervisor.on_start()
   def start_link(opts) do
     id = Keyword.fetch!(opts, :id)
-    connection = Keyword.fetch!(opts, :connection)
 
     info = %{
       port: Keyword.fetch!(opts, :port),
-      connection: Keyword.delete(connection, :pass)
+      config_tools: Keyword.get(opts, :config_tools, true)
     }
 
     Supervisor.start_link(__MODULE__, opts, name: via(id, :instance, info))
   end
 
-  @impl true
+  @impl Supervisor
   def init(opts) do
     id = Keyword.fetch!(opts, :id)
-    connection = Keyword.fetch!(opts, :connection)
-    type = Keyword.fetch!(connection, :type)
 
     bandit =
       [plug: {NervesMCP.Router, id}, port: Keyword.fetch!(opts, :port)] ++
         Keyword.take(opts, [:ip])
 
     children = [
-      {NervesMCP.History, id: id},
       {Bandit, bandit},
-      {NervesMCP.Connection.Worker,
-       id: id,
-       config: connection,
-       type: type,
-       transport: transport(type),
-       outputs: Keyword.get(opts, :outputs, [])},
-      {NervesMCP.DeviceProbe, id: id}
+      {DynamicSupervisor, name: via(id, :device_supervisor), strategy: :one_for_one},
+      {NervesMCP.Devices,
+       [server: id] ++ Keyword.take(opts, [:config, :on_output, :log_dir, :retry, :transport])}
     ]
 
-    Supervisor.init(children, strategy: :one_for_one)
+    # Whatever follows a process that went down is built on what it knew.
+    Supervisor.init(children, strategy: :rest_for_one)
   end
+
+  @doc "What a device's processes are registered under."
+  @spec device(term(), String.t()) :: {term(), String.t()}
+  def device(server, device), do: {server, device}
 
   @spec via(term(), atom()) :: {:via, Registry, term()}
   def via(id, role), do: {:via, Registry, {@registry, {id, role}}}
@@ -78,7 +78,4 @@ defmodule NervesMCP.Instance do
   def put_current(id), do: Process.put(@current, id)
   @spec current() :: term()
   def current(), do: Process.get(@current, :default)
-
-  defp transport(:uart), do: NervesMCP.Connection.UART
-  defp transport(:ssh), do: NervesMCP.Connection.SSH
 end

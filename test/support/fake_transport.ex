@@ -5,15 +5,24 @@
 defmodule NervesMCP.FakeTransport do
   @moduledoc false
 
-  # A device link that reports to the test process named in the config.
+  # A device link that reports to a test process: the one named in the config,
+  # or the one that called `own/0` when the config is that of a real device.
+  # A function under `:open` in the config decides how opening the link goes.
 
   @behaviour NervesMCP.Connection.Transport
 
+  @spec own() :: :ok
+  def own(), do: :persistent_term.put(__MODULE__, self())
+
   @impl NervesMCP.Connection.Transport
   def open(config) do
-    test = Keyword.fetch!(config, :test)
+    test = Keyword.get_lazy(config, :test, fn -> :persistent_term.get(__MODULE__) end)
     send(test, {:opened, self()})
-    {:ok, test}
+
+    case Keyword.get(config, :open) do
+      nil -> {:ok, test}
+      open -> with :ok <- open.(), do: {:ok, test}
+    end
   end
 
   @impl NervesMCP.Connection.Transport
