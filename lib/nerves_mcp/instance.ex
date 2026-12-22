@@ -57,19 +57,23 @@ defmodule NervesMCP.Instance do
   @spec via(term(), atom(), term()) :: {:via, Registry, term()}
   def via(id, role, value), do: {:via, Registry, {@registry, {id, role}, value}}
 
+  # The registry forgets a process shortly after it is gone, not right away.
   @spec lookup(term(), atom()) :: {:ok, pid(), term()} | :error
   def lookup(id, role) do
-    case Registry.lookup(@registry, {id, role}) do
-      [{pid, value}] -> {:ok, pid, value}
-      [] -> :error
+    with [{pid, value}] <- Registry.lookup(@registry, {id, role}),
+         true <- Process.alive?(pid) do
+      {:ok, pid, value}
+    else
+      _none -> :error
     end
   end
 
   @spec all() :: [map()]
   def all() do
     @registry
-    |> Registry.select([{{{:"$1", :instance}, :_, :"$2"}, [], [{{:"$1", :"$2"}}]}])
-    |> Enum.map(fn {id, info} -> Map.put(info, :id, id) end)
+    |> Registry.select([{{{:"$1", :instance}, :"$2", :"$3"}, [], [{{:"$1", :"$2", :"$3"}}]}])
+    |> Enum.filter(fn {_id, pid, _info} -> Process.alive?(pid) end)
+    |> Enum.map(fn {id, _pid, info} -> Map.put(info, :id, id) end)
   end
 
   # The MCP transport asks for the server definition without saying which
