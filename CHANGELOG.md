@@ -28,6 +28,10 @@ library and its MCP tools are used.
   :devices`, a map of devices by id.
 * `mix nerves_mcp` knows a device named on the command line by that name.
   Options such as `--speed` no longer change a configured device.
+* `NervesMCP.start_server/2` returns `{:error, {:invalid_config, message}}`
+  where it returned `{:error, {:invalid_connection, message}}`.
+* The server map from `NervesMCP.start_server/2`, `server/1` and `servers/0` no
+  longer has `:connection`. Use `NervesMCP.config/1` or `devices/1`.
 
 ### Added
 
@@ -36,6 +40,9 @@ library and its MCP tools are used.
 * The MCP tools `list_devices`, `get_config`, `load_config`, `add_device`,
   `remove_device`, `connect_device` and `disconnect_device`.
 * `mix nerves_mcp` takes several devices, a `--config` JSON file, or nothing.
+* The `mix nerves_mcp` prompt has a `devices` command, and its `console` and
+  `history` commands take a device.
+* `mix nerves_mcp --help` prints the usage.
 * `:config_tools` and `--no-config-tools`, to keep MCP clients from changing
   which devices there are.
 
