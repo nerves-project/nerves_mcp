@@ -241,8 +241,32 @@ defmodule NervesMCP do
         :gen_tcp.close(socket)
         true
 
+      {:error, :eaddrinuse} ->
+        only_closing?(port, ip[:ip])
+
       {:error, _reason} ->
         false
+    end
+  end
+
+  # A server that just stopped leaves its last connections closing, which holds
+  # the port against a plain listen but not against Bandit's, with `reuseaddr`.
+  # Checking with `reuseaddr` won't do: on macOS it also shares a port that
+  # another program listens on at every address. Listening on every address
+  # ourselves, there is no single address to ask.
+  defp only_closing?(_port, ip) when ip in [:any, {0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}],
+    do: false
+
+  defp only_closing?(port, :loopback), do: only_closing?(port, {127, 0, 0, 1})
+
+  defp only_closing?(port, ip) do
+    case :gen_tcp.connect(ip, port, [], 1_000) do
+      {:ok, socket} ->
+        :gen_tcp.close(socket)
+        false
+
+      {:error, reason} ->
+        reason == :econnrefused
     end
   end
 

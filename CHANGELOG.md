@@ -53,6 +53,14 @@ library and its MCP tools are used.
   or waiting for it with `is_device_up` tries right away.
 * An SSH host or user that `ssh` would read as an option is refused.
 
+### Fixed
+
+* A server that is started again soon after it stopped gets the same port. A
+  client that had been connected made the port look taken for a while. This
+  does not yet cover servers that listen on every address, with `ip: :any`.
+* `NervesMCP.server/1` and `servers/0` no longer return a server for a moment
+  after `stop_server/1` has stopped it.
+
 ## v0.1.0
 
 Initial version.

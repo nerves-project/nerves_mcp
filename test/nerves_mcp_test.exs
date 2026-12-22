@@ -129,6 +129,38 @@ defmodule NervesMCPTest do
       assert start("a") == {:error, :already_started}
     end
 
+    test "comes back on the same port when a client was connected" do
+      # Not one of @ports, as it stays held for a while.
+      port = 23_410
+      {:ok, _server} = start("a", port: port)
+      {:ok, client} = :gen_tcp.connect(~c"localhost", port, [:binary, active: false])
+      :ok = :gen_tcp.send(client, "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
+      {:ok, _response} = :gen_tcp.recv(client, 0, 1_000)
+
+      :ok = NervesMCP.stop_server("a")
+      :gen_tcp.close(client)
+
+      # The closed connection still holds the port for a listen of its own.
+      assert :gen_tcp.listen(port, ip: :loopback) == {:error, :eaddrinuse}
+      assert {:ok, %{port: ^port}} = start("a", port: [port | Enum.to_list(@ports)])
+    end
+
+    test "skips a port something else is listening on at every address" do
+      {:ok, socket} = :gen_tcp.listen(23_400, ip: :any, reuseaddr: true)
+      on_exit(fn -> :gen_tcp.close(socket) end)
+
+      assert {:ok, %{port: 23_401}} = start("a")
+    end
+
+    test "a stopped server is gone right away" do
+      for _ <- 1..50 do
+        assert {:ok, _server} = start("a")
+        assert :ok = NervesMCP.stop_server("a")
+        assert NervesMCP.server("a") == nil
+        refute Enum.any?(NervesMCP.servers(), &(&1.id == "a"))
+      end
+    end
+
     test "reports when no port is free" do
       {:ok, _server} = start("a", port: 23_400)
 
